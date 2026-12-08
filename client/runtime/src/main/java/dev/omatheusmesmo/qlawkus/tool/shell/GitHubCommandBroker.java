@@ -49,6 +49,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Runs authenticated GitHub CLI and remote Git operations as the application user. The only
@@ -78,6 +79,18 @@ public class GitHubCommandBroker {
     static final int MAX_REQUEST_BYTES = 64 * 1024;
     private static final int MAX_ARGUMENTS = 128;
     private static final int MAX_ARGUMENT_CHARS = 8192;
+    private static final int MAX_SHALLOW_COMMITS = 512;
+    /**
+     * Gives {@code git clone} the shallow boundary through its template directory, which it copies
+     * into the new repository before checking that the bundle holds every object it needs.
+     */
+    private static final String SEED_SHALLOW_TEMPLATE = "case \"$shallow\" in\n"
+            + "  '') ;;\n"
+            + "  *[!0-9a-f,]*) echo 'GitHub broker response is invalid' >&2; exit 1 ;;\n"
+            + "  *) mkdir \"$tmp/template\" && printf '%s\\n' \"$shallow\" | tr ',' '\\n' > \"$tmp/template/shallow\" || exit 1\n"
+            + "     set -- \"$@\" \"--template=$tmp/template\" ;;\n"
+            + "esac\n";
+    private static final Pattern OBJECT_ID = Pattern.compile("[0-9a-f]{40}(?:[0-9a-f]{24})?");
     private static final int MAX_STDOUT_BYTES = 48 * 1024 * 1024;
     private static final int MAX_STDERR_BYTES = 4096;
     private static final int MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
@@ -249,8 +262,26 @@ public class GitHubCommandBroker {
     private String runAsBundleFallback(Path helper) {
         String asAgent = runAs.shellLine(runAsCommand(List.of(helper.toString())));
         String agentUser = runAs.shellLine(List.of(runAs.user()));
-        return "if [ \"$(/usr/bin/id -un)\" = " + agentUser + " ]; then exec " + runAs.shellLine(List.of(helper.toString()))
-                + " \"$@\"; fi; unset GH_TOKEN; exec " + asAgent + " \"$@\"";
+        return bundleFallbackLine(agentUser, runAs.shellLine(List.of(helper.toString())), asAgent);
+    }
+
+    static String bundleFallbackLine(String agentUser, String direct, String asAgent) {
+        return "{ if [ \"$(/usr/bin/id -un)\" = " + agentUser + " ]; then exec " + direct
+                + " \"$@\"; fi; unset GH_TOKEN; exec " + asAgent + " \"$@\"; }";
+    }
+
+    /** The commits where a shallow clone cut the history, which a Git bundle does not carry. */
+    static List<String> shallowBoundary(Path gitDirectory) throws IOException {
+        Path shallow = gitDirectory.resolve("shallow");
+        if (!Files.isRegularFile(shallow, LinkOption.NOFOLLOW_LINKS)) {
+            return List.of();
+        }
+        try (Stream<String> lines = Files.lines(shallow, StandardCharsets.US_ASCII)) {
+            return lines.map(String::strip)
+                    .filter(line -> OBJECT_ID.matcher(line).matches())
+                    .limit(MAX_SHALLOW_COMMITS)
+                    .toList();
+        }
     }
 
     private List<String> runAsCommand(List<String> command) {
@@ -714,7 +745,7 @@ public class GitHubCommandBroker {
             return CommandResult.rejected("The Git bundle is larger than the broker limit");
         }
         return new CommandResult(Base64.getEncoder().encodeToString(Files.readAllBytes(bundle)), stderr,
-                0, false, true);
+                0, false, true, shallowBoundary(gitDirectory));
     }
 
     private Path createBareRepository(String remote, Path sourceGitDirectory) throws IOException {
@@ -1564,11 +1595,12 @@ public class GitHubCommandBroker {
                 + "cat > \"$tmp/remote.bundle\" || exit 1\n"
                 + "case \"$operation\" in\n"
                 + "  clone)\n"
-                + "    remote=$1; destination=$2; branch=$3; quiet=$4; verbose=$5\n"
+                + "    remote=$1; destination=$2; branch=$3; quiet=$4; verbose=$5; shallow=${6-}\n"
                 + "    set -- clone\n"
                 + "    [ -n \"$branch\" ] && set -- \"$@\" --branch \"$branch\"\n"
                 + "    [ -n \"$quiet\" ] && set -- \"$@\" --quiet\n"
                 + "    [ -n \"$verbose\" ] && set -- \"$@\" --verbose\n"
+                + SEED_SHALLOW_TEMPLATE
                 + "    set -- \"$@\" \"$tmp/remote.bundle\" \"$destination\"\n"
                 + "    /usr/bin/git \"$@\" || exit $?\n"
                 + "    /usr/bin/git -C \"$destination\" remote set-url origin \"$remote\"\n"
@@ -1606,6 +1638,7 @@ public class GitHubCommandBroker {
                 + "    case \"$1\" in\n"
                 + "      clone) shift ;;\n"
                 + "      --branch|-b) branch=$2; shift 2 ;;\n"
+                + "      --depth) shift 2 ;;\n"
                 + "      --quiet) quiet=1; shift ;;\n"
                 + "      --verbose) verbose=1; shift ;;\n"
                 + "      -*) shift ;;\n"
@@ -1616,18 +1649,21 @@ public class GitHubCommandBroker {
                 + "  destination=${destination%.git}\n"
                 + "  bundle=$(awk 'tolower($1)==\"x-qlawkus-git-bundle:\" {gsub(\"\\\\r\", \"\", $2); value=$2} END {print value}' \"$tmp/headers\")\n"
                 + "  [ \"$bundle\" = true ] || { cat \"$tmp/body\" >&2; exit 1; }\n"
+                + "  umask \"$caller_umask\"\n"
+                + "  shallow=$(awk 'tolower($1)==\"x-qlawkus-git-shallow:\" {gsub(\"\\\\r\", \"\", $2); value=$2} END {print value}' \"$tmp/headers\")\n"
                 + (bundleFallback == null
                         ? "  unset GH_TOKEN\n"
                                 + "  set -- clone\n"
                                 + "  [ -n \"$branch\" ] && set -- \"$@\" --branch \"$branch\"\n"
                                 + "  [ -n \"$quiet\" ] && set -- \"$@\" --quiet\n"
                                 + "  [ -n \"$verbose\" ] && set -- \"$@\" --verbose\n"
+                                + SEED_SHALLOW_TEMPLATE
                                 + "  set -- \"$@\" \"$tmp/remote.bundle\" \"$destination\"\n"
                                 + "  base64 -d \"$tmp/body\" > \"$tmp/remote.bundle\" || exit 1\n"
                                 + "  /usr/bin/git \"$@\" || exit $?\n"
                                 + "  /usr/bin/git -C \"$destination\" remote set-url origin \"$remote\" || exit $?\n"
                         : "  unset GH_TOKEN\n"
-                                + "  set -- clone \"$remote\" \"$destination\" \"$branch\" \"$quiet\" \"$verbose\"\n"
+                                + "  set -- clone \"$remote\" \"$destination\" \"$branch\" \"$quiet\" \"$verbose\" \"$shallow\"\n"
                                 + "  base64 -d \"$tmp/body\" | " + bundleFallback + "\n"
                                 + "  exit $?\n")
                 + "  exit 0\n"
@@ -1635,6 +1671,7 @@ public class GitHubCommandBroker {
         String after = tool.equals("git") ? "if [ \"${fetch-}\" = 1 ]; then\n"
                 + "  bundle=$(awk 'tolower($1)==\"x-qlawkus-git-bundle:\" {gsub(\"\\\\r\", \"\", $2); value=$2} END {print value}' \"$tmp/headers\")\n"
                 + "  [ \"$bundle\" = true ] || { cat \"$tmp/body\" >&2; exit 1; }\n"
+                + "  umask \"$caller_umask\"\n"
                 + (bundleFallback == null
                         ? "  base64 -d \"$tmp/body\" > \"$tmp/remote.bundle\" || exit 1\n"
                                 + "  unset GH_TOKEN\n"
@@ -1655,6 +1692,7 @@ public class GitHubCommandBroker {
                 + "  broker_key=$(cat \"$key_file\") || exit 1\n"
                 + "fi\n"
                 + "[ \"${#broker_key}\" -eq 43 ] || { echo 'GitHub broker authorization is invalid' >&2; exit 1; }\n"
+                + "caller_umask=$(umask)\n"
                 + "umask 077\n"
                 + "tmp=$(mktemp -d) || exit 1\n"
                 + "trap 'rm -rf \"$tmp\"' EXIT HUP INT TERM\n"
@@ -1743,13 +1781,14 @@ public class GitHubCommandBroker {
     public record Request(String workingDirectory, List<String> arguments) {
     }
 
-    public record CommandResult(String stdout, String stderr, int exitCode, boolean rejected, boolean gitBundle) {
+    public record CommandResult(String stdout, String stderr, int exitCode, boolean rejected, boolean gitBundle,
+            List<String> shallow) {
         public CommandResult(String stdout, String stderr, int exitCode, boolean rejected) {
-            this(stdout, stderr, exitCode, rejected, false);
+            this(stdout, stderr, exitCode, rejected, false, List.of());
         }
 
         static CommandResult rejected(String message) {
-            return new CommandResult("", message + System.lineSeparator(), 1, true, false);
+            return new CommandResult("", message + System.lineSeparator(), 1, true, false, List.of());
         }
     }
 }
